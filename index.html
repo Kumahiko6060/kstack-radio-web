@@ -43,6 +43,13 @@ label{font-size:14px;color:#c7ccd2;display:flex;align-items:center;gap:8px;margi
     <button id="talk" class="btn talk">押している間 話す</button>
     <label><input type="checkbox" id="toggle"> 押すたびに 話す/止める を切り替える</label>
     <div class="list" id="list"></div>
+    <div class="list" id="net">
+      <div class="p"><span>無線の遅れ(通信+受信バッファ)</span><span id="lat">-</span></div>
+      <div class="p"><span class="sub">往復時間(スマホ⇔サーバー)</span><span id="rtt" class="sub">-</span></div>
+      <div class="p"><span class="sub">受信バッファ</span><span id="jb" class="sub">-</span></div>
+      <div class="p"><span class="sub">音の抜け(パケット損失)</span><span id="loss" class="sub">-</span></div>
+    </div>
+    <div class="sub" style="margin-top:4px">※ G83側の処理とイヤホンの遅れは含みません(試験用の表示)</div>
     <button id="leave" class="btn gray">退出する</button>
   </div>
   <div id="st" class="st"></div>
@@ -55,6 +62,7 @@ const $ = id => document.getElementById(id);
 const LK = window.LivekitClient;
 const KEY = "kstack-radio-staff";
 let room = null, mic = null, talking = false, creds = null;
+let radioTrack = null, netTimer = null, netLast = null;
 
 function status(t, err){ $("st").textContent = t; $("st").className = "st" + (err ? " err" : ""); }
 
@@ -113,8 +121,11 @@ async function join(){
     status("接続中…");
     room = new LK.Room({adaptiveStream: false, dynacast: false,
       audioCaptureDefaults: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
-    room.on(LK.RoomEvent.TrackSubscribed, t => { if (t.kind === "audio") { const a = t.attach(); a.playsInline = true; document.body.appendChild(a); } renderList(); });
-    room.on(LK.RoomEvent.TrackUnsubscribed, t => { t.detach().forEach(e => e.remove()); renderList(); });
+    room.on(LK.RoomEvent.TrackSubscribed, (t, pub, p) => {
+      if (t.kind === "audio") { const a = t.attach(); a.playsInline = true; document.body.appendChild(a); }
+      if (p && p.identity === "control-center" && pub && pub.trackName === "radio") { radioTrack = t; netLast = null; }
+      renderList(); });
+    room.on(LK.RoomEvent.TrackUnsubscribed, t => { t.detach().forEach(e => e.remove()); if (t === radioTrack) radioTrack = null; renderList(); });
     ["ParticipantConnected","ParticipantDisconnected","ActiveSpeakersChanged","ParticipantAttributesChanged","TrackMuted","TrackUnmuted"]
       .forEach(ev => room.on(LK.RoomEvent[ev], renderList));
     room.on(LK.RoomEvent.Reconnecting, () => status("再接続中…", true));
@@ -122,6 +133,7 @@ async function join(){
     room.on(LK.RoomEvent.Disconnected, (reason) => {
       status(reason === LK.DisconnectReason.PARTICIPANT_REMOVED ? "コントロールセンターにより退出しました" : "切断されました", true);
       $("in").classList.add("hide"); $("pre").classList.remove("hide"); $("join").disabled = false; room = null; mic = null;
+      clearInterval(netTimer); netTimer = null; radioTrack = null; netLast = null;
     });
     await room.connect(creds.u, creds.t);
     await room.startAudio();
@@ -131,12 +143,39 @@ async function join(){
     $("pre").classList.add("hide"); $("in").classList.remove("hide");
     status("● 参加中");
     renderList();
+    clearInterval(netTimer); netTimer = setInterval(netStats, 1000);
   } catch (e) {
     const m = e && e.message ? e.message : String(e);
     status("参加できませんでした: " + (/401|token|expired/i.test(m) ? "合言葉が無効か期限切れです。QR を読み直してください" : m), true);
     if (room) { try { await room.disconnect(); } catch (_) {} room = null; }
     $("join").disabled = false;
   }
+}
+
+// 試験用:無線の音の通信状況(1秒ごと)。受信バッファは直近1秒の平均
+async function netStats(){
+  if (!radioTrack || !radioTrack.getRTCStatsReport) return;
+  let rep; try { rep = await radioTrack.getRTCStatsReport(); } catch (e) { return; }
+  if (!rep) return;
+  let inb = null, pair = null;
+  rep.forEach(s => {
+    if (s.type === "inbound-rtp" && s.kind === "audio") inb = s;
+    if (s.type === "candidate-pair" && (s.nominated || s.selected) && s.state === "succeeded") pair = s;
+  });
+  if (!inb) return;
+  const rtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
+  let jb = null;
+  if (netLast && inb.jitterBufferEmittedCount > netLast.cnt) {
+    jb = (inb.jitterBufferDelay - netLast.delay) / (inb.jitterBufferEmittedCount - netLast.cnt) * 1000;
+  } else if (inb.jitterBufferEmittedCount) {
+    jb = inb.jitterBufferDelay / inb.jitterBufferEmittedCount * 1000;
+  }
+  netLast = {delay: inb.jitterBufferDelay || 0, cnt: inb.jitterBufferEmittedCount || 0};
+  $("rtt").textContent = rtt != null ? rtt.toFixed(0) + " ms" : "-";
+  $("jb").textContent = jb != null ? jb.toFixed(0) + " ms" : "-";
+  $("lat").textContent = jb != null ? "約 " + ((rtt || 0) / 2 + jb).toFixed(0) + " ms" : "-";
+  const tot = (inb.packetsReceived || 0) + (inb.packetsLost || 0);
+  $("loss").textContent = tot ? ((inb.packetsLost || 0) / tot * 100).toFixed(2) + " %" : "-";
 }
 
 async function setTalk(on){
